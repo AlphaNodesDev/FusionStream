@@ -816,8 +816,10 @@ handle('app:info', async () => ({ version: app.getVersion(), cacheDir: CACHE_DIR
 // ---------------------------------------------------------------------------
 // Window
 // ---------------------------------------------------------------------------
+// Can run again after the window was closed (see showMainWindow), so every
+// handler below talks to its own `win`, never to whatever mainWindow is later.
 function createWindow() {
-  mainWindow = new BrowserWindow({
+  const win = new BrowserWindow({
     width: 1400,
     height: 860,
     minWidth: 360,
@@ -835,29 +837,34 @@ function createWindow() {
     }
   });
 
-  mainWindow.removeMenu();
-  mainWindow.once('ready-to-show', () => mainWindow.show());
+  mainWindow = win;
+
+  win.removeMenu();
+  win.once('ready-to-show', () => win.show());
   // Fallback in case ready-to-show never fires (renderer hang).
-  setTimeout(() => { if (!mainWindow.isDestroyed() && !mainWindow.isVisible()) mainWindow.show(); }, 3000);
-  mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
+  setTimeout(() => { if (!win.isDestroyed() && !win.isVisible()) win.show(); }, 3000);
+  win.loadFile(path.join(__dirname, 'src', 'index.html'));
 
   // A dead or closed renderer can't be reading a remux any more. (A reload is
   // covered too: the HTTP response closes, which kills the ffmpeg process.)
-  mainWindow.webContents.on('render-process-gone', killAllFixJobs);
-  mainWindow.on('closed', killAllFixJobs);
+  win.webContents.on('render-process-gone', killAllFixJobs);
+  win.on('closed', () => {
+    killAllFixJobs();
+    if (mainWindow === win) mainWindow = null;
+  });
 
   // Never navigate the app window away; open web links in the browser.
-  mainWindow.webContents.on('will-navigate', (e) => e.preventDefault());
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
+  win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
   // Surface renderer warnings/errors in the terminal.
-  mainWindow.webContents.on('console-message', (e) => {
+  win.webContents.on('console-message', (e) => {
     if (e.level === 'warning' || e.level === 'error') console.log(`[renderer:${e.level}] ${e.message} (${e.sourceId}:${e.lineNumber})`);
   });
-  mainWindow.webContents.on('before-input-event', (_e, input) => {
-    if (input.type === 'keyDown' && input.key === 'F12') mainWindow.webContents.toggleDevTools();
+  win.webContents.on('before-input-event', (_e, input) => {
+    if (input.type === 'keyDown' && input.key === 'F12') win.webContents.toggleDevTools();
   });
 }
 
@@ -893,18 +900,28 @@ function linkToManifest(link) {
   }
 }
 
+const hasMainWindow = () => Boolean(mainWindow && !mainWindow.isDestroyed());
+
+// Brings the app to the front for a second launch or a link. The window can be
+// gone while the app still runs (a web player window is open), so it is
+// recreated then instead of being touched after it was destroyed.
+function showMainWindow() {
+  if (!app.isReady()) return; // whenReady() opens it
+  if (!hasMainWindow()) { createWindow(); return; }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
 function handleLink(link) {
   const manifestUrl = linkToManifest(link);
   if (!manifestUrl) return;
-  if (mainWindow && !mainWindow.webContents.isLoading()) {
+  if (hasMainWindow() && !mainWindow.webContents.isLoading()) {
     mainWindow.webContents.send('addon:install-request', manifestUrl);
   } else {
     pendingInstall = manifestUrl; // delivered when the renderer asks on startup
   }
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
-  }
+  showMainWindow();
 }
 
 const findLink = (argv) => argv.find((a) => PROTOCOLS.some((p) => String(a).toLowerCase().startsWith(p + '://')));
@@ -920,7 +937,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('second-instance', (_e, argv) => {
     const link = findLink(argv);
     if (link) handleLink(link);
-    else if (mainWindow) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.focus(); }
+    else showMainWindow();
   });
 }
 app.on('open-url', (e, url) => { e.preventDefault(); handleLink(url); }); // macOS
@@ -967,6 +984,16 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
+// 'window-all-closed' never fires while the hidden provider sandbox window
+// exists, so closing the app window used to leave FusionStream running unseen,
+// torrents included. Quit as soon as no visible window is left.
+function quitIfNothingVisible() {
+  if (process.platform === 'darwin' || hasMainWindow()) return; // the app window still open (or still starting)
+  const visible = BrowserWindow.getAllWindows().some((w) => !w.isDestroyed() && w.isVisible());
+  if (!visible) app.quit();
+}
+app.on('browser-window-created', (_e, win) => win.on('closed', () => setImmediate(quitIfNothingVisible)));
+
 app.on('before-quit', () => {
   killAllFixJobs();
   for (const hash of [...torrents.keys()]) destroyTorrent(hash);
@@ -976,50 +1003,3 @@ app.on('before-quit', () => {
   // Only our own temp cache folder is removed.
   try { fs.rmSync(CACHE_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
 });
-
-// --- TEMP VERIFICATION HARNESS (remove before shipping) -------------------
-// Enabled only with FS_HARNESS=<dir>. Polls <dir> for cmd-*.json files:
-//   { "js": "<renderer expression>", "shot": "name.png", "width": 1400, "height": 860 }
-// and writes res-<n>.json with the result.
-if (process.env.FS_HARNESS) {
-  const hdir = process.env.FS_HARNESS;
-  let busy = false;
-  setInterval(async () => {
-    if (busy || !mainWindow || mainWindow.isDestroyed()) return;
-    let files = [];
-    try { files = fs.readdirSync(hdir).filter((f) => /^cmd-.*\.json$/.test(f)).sort(); } catch { return; }
-    if (!files.length) return;
-    busy = true;
-    const f = files[0];
-    const full = path.join(hdir, f);
-    const out = { cmd: f, ok: true };
-    try {
-      const c = JSON.parse(fs.readFileSync(full, 'utf8'));
-      fs.unlinkSync(full);
-      if (c.width) { mainWindow.setContentSize(c.width, c.height || 860); await new Promise((r) => setTimeout(r, 700)); }
-      if (c.js) out.value = await mainWindow.webContents.executeJavaScript(c.js, true);
-      if (c.key) {
-        mainWindow.focus();
-        const mods = c.shift ? ['shift'] : [];
-        mainWindow.webContents.sendInputEvent({ type: 'keyDown', keyCode: c.key, modifiers: mods });
-        mainWindow.webContents.sendInputEvent({ type: 'char', keyCode: c.key, modifiers: mods });
-        mainWindow.webContents.sendInputEvent({ type: 'keyUp', keyCode: c.key, modifiers: mods });
-        await new Promise((r) => setTimeout(r, 250));
-      }
-      if (c.after) out.after = await mainWindow.webContents.executeJavaScript(c.after, true);
-      if (c.wait) await new Promise((r) => setTimeout(r, c.wait));
-      if (c.shot) {
-        const img = await mainWindow.capturePage();
-        fs.writeFileSync(path.join(hdir, c.shot), img.toPNG());
-        out.shot = c.shot;
-      }
-    } catch (err) {
-      out.ok = false;
-      out.error = String(err && err.message || err);
-      try { fs.unlinkSync(full); } catch { /* already gone */ }
-    }
-    fs.writeFileSync(path.join(hdir, 'res-' + f.replace(/^cmd-/, '')), JSON.stringify(out));
-    busy = false;
-  }, 250);
-}
-// --- END TEMP VERIFICATION HARNESS ---------------------------------------
