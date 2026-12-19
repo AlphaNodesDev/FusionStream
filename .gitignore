@@ -1,0 +1,14 @@
+# App dependencies and build output
+/FS V5/node_modules
+/FS V5/dist
+# Bundled ffmpeg/ffprobe binaries (~150 MB, fetched from BtbN/FFmpeg-Builds).
+# See FS V5/vendor/ffmpeg/NOTICE.md for the exact build and how to restore it.
+/FS V5/vendor/ffmpeg/win-x64
+.env
+
+# Local only, not part of the repo
+/.agents
+/.kiro
+/website
+/FusionStream_Logo_Pack
+/package-lock.json
